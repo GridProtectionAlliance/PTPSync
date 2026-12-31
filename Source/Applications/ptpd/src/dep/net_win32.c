@@ -47,36 +47,33 @@
  * @return TRUE if successful
  */
 Boolean
-netShutdownWSA2(NetPath * netPath)
+netShutdownWSA2(NetPath *netPath)
 {
-    /* Close sockets */
-    if (netPath->eventSock > 0)
-        closesocket(netPath->eventSock);
-    netPath->eventSock = -1;
-
-    if (netPath->generalSock > 0)
-        closesocket(netPath->generalSock);
-    netPath->generalSock = -1;
-
-    /* Close all event handles */
+    if (netPath->wsaStarted) {
+        if (netPath->eventSock != INVALID_SOCKET)
+            closesocket(netPath->eventSock);
+        if (netPath->generalSock != INVALID_SOCKET)
+            closesocket(netPath->generalSock);
+    }
+    netPath->eventSock = netPath->generalSock = INVALID_SOCKET;
     if (netPath->eventHEvent) {
         WSACloseEvent(netPath->eventHEvent);
-        netPath->eventHEvent = 0;
+        netPath->eventHEvent = NULL;
     }
     if (netPath->generalHEvent) {
         WSACloseEvent(netPath->generalHEvent);
-        netPath->generalHEvent = 0;
+        netPath->generalHEvent = NULL;
     }
-    /* Close WinSock */
-    WSACleanup();
-
 #if defined(TIMESTAMPING_PCAP)
-    /* if using PCAP, close it */
-    if(netPath->eventPcap) {
+    if (netPath->eventPcap) {
         pcap_close(netPath->eventPcap);
+        netPath->eventPcap = NULL;
     }
 #endif
-
+    if (netPath->wsaStarted) {
+        WSACleanup();
+        netPath->wsaStarted = FALSE;
+    }
     return TRUE;
 }
 
@@ -125,6 +122,8 @@ netFindInterfaceWin32(NetPath * netPath, Octet * ifaceName, UInteger8 * communic
     if(NO_ERROR != dwRetVal) {
         SetLastError(dwRetVal);
         PERROR("GetAdaptersAddresses");
+        if (pAddresses) HeapFree(GetProcessHeap(), 0, pAddresses);
+        return FALSE;
     }
 
     /* walk array */
@@ -133,7 +132,8 @@ netFindInterfaceWin32(NetPath * netPath, Octet * ifaceName, UInteger8 * communic
             continue;
         }
 
-        if(NULL == pCurrAddresses->FirstUnicastAddress) {
+        if (pCurrAddresses->OperStatus != IfOperStatusUp ||
+            NULL == pCurrAddresses->FirstUnicastAddress) {
             continue;
         }
 
@@ -182,16 +182,18 @@ netInitWSA2(NetPath * netPath)
     WORD version;
     int ret = 0;
 
+    if (netPath->wsaStarted) return TRUE;
+    netPath->eventSock = netPath->generalSock = INVALID_SOCKET;
     // Winsock 2 required
     version = (MAKEWORD(2, 2));
     ret = WSAStartup(version, &data);
 
     if(ret != 0)
     {
-        PERROR("netInitWSA2");
+        ERROR("WSAStartup failed: %d\n", ret);
         return FALSE;
     }
-
+    netPath->wsaStarted = TRUE;
     return TRUE;
 }
 
@@ -265,49 +267,40 @@ netInitTimestampsPcap(NetPath *netPath, RunTimeOpts * rtOpts)
  * result < 0: error occured
  */
 int
-netSelectWSA2(TimeInternal * timeout, NetPath * netPath)
+netSelectWSA2(TimeInternal *timeout, NetPath *netPath)
 {
-    int ret = 0;
-    int n = 0;
-
-    WSAEVENT pEvents[4];
-
-    // initialize events
-    if(!netPath->eventHEvent) {
-        netPath->eventHEvent = WSACreateEvent();
-        WSAEventSelect(netPath->eventSock, netPath->eventHEvent, FD_READ);
-
-        netPath->generalHEvent = WSACreateEvent();
-        WSAEventSelect(netPath->generalSock, netPath->generalHEvent, FD_READ);
+    int ret;
+    fd_set readers;
+    struct timeval tv;
+    /* Never wait forever: service monotonic timers and the listening retry
+     * even if Windows loses a socket notification or multicast traffic. */
+    uint64_t usec = 200000;
+    if (timeout && timeout->seconds >= 0 && timeout->nanoseconds >= 0) {
+        uint64_t requested = (uint64_t)timeout->seconds * 1000000ULL + timeout->nanoseconds / 1000;
+        if (requested < usec) usec = requested;
     }
-
-    pEvents[n++] = netPath->eventHEvent;
-
-    pEvents[n++] = netPath->generalHEvent;
-
-    if(NULL != TimerSelectInterrupt) {
-        pEvents[n++] = TimerSelectInterrupt;
+    if (!netPath->wsaStarted || netPath->eventSock == INVALID_SOCKET ||
+        netPath->generalSock == INVALID_SOCKET) {
+        ERROR("PTP socket pair unavailable\n");
+        return -1;
     }
-
+    FD_ZERO(&readers);
+    FD_SET(netPath->eventSock, &readers);
+    FD_SET(netPath->generalSock, &readers);
+    tv.tv_sec = (long)(usec / 1000000);
+    tv.tv_usec = (long)(usec % 1000000);
+    ret = select(0, &readers, NULL, NULL, &tv);
+    if (ret == SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        if (err == WSAEINTR) return 0;
+        ERROR("PTP socket select failed: WSA %d\n", err);
+        return -1;
+    }
 #if defined(TIMESTAMPING_PCAP)
-    pEvents[n++] = pcap_getevent(netPath->eventPcap);
+    if (ret == 0 && netPath->eventPcap &&
+        WaitForSingleObject(pcap_getevent(netPath->eventPcap), 0) == WAIT_OBJECT_0)
+        return 1;
 #endif
-    ret = WaitForMultipleObjects(n, pEvents, FALSE, INFINITE);
-
-    if (ret >= WSA_WAIT_EVENT_0) {
-        ret -= WSA_WAIT_EVENT_0;
-        ret += 1;
-
-        /* cleare appropriate event*/
-        ResetEvent(pEvents[ret-1]);
-
-        /* if the event is from timer, return value is 0 */
-        if(pEvents[ret-1] == TimerSelectInterrupt) {
-            ret = 0;
-        }
-    } else {
-        ret = 0;
-    }
     return ret;
 }
 
@@ -341,34 +334,30 @@ netRecvEventPcap(Octet *buf, TimeInternal *time, NetPath * netPath)
 }
 #endif
 
-ssize_t
-netRecvEventWSA2(Octet *buf, TimeInternal *time, NetPath * netPath)
+/* Socket handles are made nonblocking during initialization. Windows errors
+ * other than a harmless empty/interrupted receive must reach the state machine. */
+static ssize_t
+recvDatagramWSA2(SOCKET sock, Octet *buf)
 {
-    ssize_t ret;
     struct sockaddr_in addr;
-    socklen_t addr_len = sizeof(struct sockaddr_in);
-
-#if defined(TIMESTAMPING_GET_TIME)
-    if(NULL != time) {
-        /* we dont have better oportunity to recieve timestamp (if not using WinPcap) */
-        getTime(time);
+    int addr_len = sizeof(addr);
+    int ret = recvfrom(sock, buf, PACKET_SIZE, 0, (struct sockaddr *)&addr, &addr_len);
+    if (ret == SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK || err == WSAEINTR) return 0;
+        ERROR("PTP UDP receive failed: WSA %d\n", err);
+        return -1;
     }
-#endif
-
-    ret = recvfrom(netPath->eventSock, buf, PACKET_SIZE, MSG_PEEK, (struct sockaddr *)&addr, &addr_len);
-    if(ret > 0) {
-        ret = recvfrom(netPath->eventSock, buf, PACKET_SIZE, 0, (struct sockaddr *)&addr, &addr_len);
-    } else {
-        errno = EAGAIN;
-        ret = 0;
-    }
-    if(ret <= 0) {
-        if(errno == EAGAIN || errno == EINTR)
-            return 0;
-        return ret;
-    }
-
     return ret;
+}
+
+ssize_t
+netRecvEventWSA2(Octet *buf, TimeInternal *time, NetPath *netPath)
+{
+#if defined(TIMESTAMPING_GET_TIME)
+    if (time) getTime(time);
+#endif
+    return recvDatagramWSA2(netPath->eventSock, buf);
 }
 
 /**
@@ -383,26 +372,7 @@ netRecvEventWSA2(Octet *buf, TimeInternal *time, NetPath * netPath)
  */
 
 ssize_t
-netRecvGeneralWSA2(Octet * buf, NetPath * netPath)
+netRecvGeneralWSA2(Octet *buf, NetPath *netPath)
 {
-    ssize_t ret;
-    struct sockaddr_in addr;
-    socklen_t addr_len = sizeof(struct sockaddr_in);
-
-    /* on windows platform is not MSG_DONTWAIT, using MSG_PEEK insted */
-    ret = recvfrom(netPath->generalSock, buf, PACKET_SIZE, MSG_PEEK, (struct sockaddr *)&addr, &addr_len);
-    if(ret > 0) {
-        ret = recvfrom(netPath->generalSock, buf, PACKET_SIZE, 0, (struct sockaddr *)&addr, &addr_len);
-    } else {
-        errno = EAGAIN;
-        ret = 0;
-    }
-
-    if (ret <= 0) {
-        if (errno == EAGAIN || errno == EINTR)
-            return 0;
-
-        return ret;
-    }
-    return ret;
+    return recvDatagramWSA2(netPath->generalSock, buf);
 }

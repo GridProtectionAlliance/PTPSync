@@ -61,11 +61,14 @@ typedef struct {
 * \brief Struct used to store network datas
  */
 typedef struct {
-  Integer32 eventSock, generalSock, multicastAddr, peerMulticastAddr,unicastAddr;
 #if defined(__WIN32__)
-	HANDLE eventHEvent;
-	HANDLE generalHEvent;
+  SOCKET eventSock, generalSock;
+  Boolean wsaStarted;
+  HANDLE eventHEvent, generalHEvent;
+#else
+  Integer32 eventSock, generalSock;
 #endif
+  Integer32 multicastAddr, peerMulticastAddr, unicastAddr;
 #if defined(TIMESTAMPING_PCAP)
 	pcap_t* eventPcap;
 #endif

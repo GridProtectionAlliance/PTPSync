@@ -39,6 +39,69 @@
 #include "ptpd.h"
 #pragma warning(disable : 4244)
 
+#if defined(__WIN32__)
+#include "rx_pair_cache.h"
+/* protocol() services a single ordinary-clock instance. */
+static RxPairCache pairCache;
+static PortIdentity pairParent;
+static UInteger8 pairDomain;
+static int pairParentValid;
+
+static void resetRxPairs(void)
+{
+    rxPairCacheReset(&pairCache);
+    pairParentValid = 0;
+}
+
+/* Parent changes can occur without a port-state transition. */
+static void selectPairParent(PtpClock *clock)
+{
+    if (!pairParentValid || pairDomain != clock->domainNumber ||
+        pairParent.portNumber != clock->parentPortIdentity.portNumber ||
+        memcmp(pairParent.clockIdentity, clock->parentPortIdentity.clockIdentity,
+               CLOCK_IDENTITY_LENGTH) != 0) {
+        rxPairCacheReset(&pairCache);
+        pairParent = clock->parentPortIdentity;
+        pairDomain = clock->domainNumber;
+        pairParentValid = 1;
+    }
+}
+
+static void updatePairedClock(RunTimeOpts *opts, PtpClock *clock)
+{
+    /* A clock step invalidates outstanding receive timestamps. Keep the
+     * completed sequence watermark to reject duplicates. */
+    int step = !opts->noAdjust && !opts->noResetClock && !opts->maxReset &&
+               clock->offsetFromMaster.seconds != 0;
+    updateClock(opts, clock);
+    if (step)
+        memset(pairCache.slot, 0, sizeof(pairCache.slot));
+}
+
+/* Store both halves independently: general-socket Follow_Up processing
+ * may precede event-socket Sync processing, even on an ordered wire. */
+static void handleRxPair(PtpClock *clock, RunTimeOpts *opts, UInteger16 seq,
+    enum RxPairPart part, const TimeInternal *stamp, const TimeInternal *correction)
+{
+    RxPairResult result;
+    TimeInternal totalCorrection;
+    selectPairParent(clock);
+    result = rxPairSubmit(&pairCache, seq, part, stamp, correction, GetTickCount64());
+    if (result.status != RX_PAIR_COMPLETE)
+        return;
+
+    clock->sync_receive_time = result.pair.syncReceive;
+    clock->lastSyncCorrectionField = result.pair.syncCorrection;
+    clock->waitingForFollow = FALSE;
+    clock->recvSyncSequenceId = seq;
+    addTime(&totalCorrection, &result.pair.followCorrection,
+            &result.pair.syncCorrection);
+    updateOffset(&result.pair.followOrigin, &clock->sync_receive_time,
+                 &clock->ofm_filt, opts, clock, &totalCorrection);
+    updatePairedClock(opts, clock);
+}
+#endif
+
 Boolean doInit(RunTimeOpts*,PtpClock*);
 void doState(RunTimeOpts*,PtpClock*);
 void toState(UInteger8,RunTimeOpts*,PtpClock*);
@@ -101,6 +164,9 @@ toState(UInteger8 state, RunTimeOpts *rtOpts, PtpClock *ptpClock)
     
     ptpClock->message_activity = TRUE;
     
+#if defined(__WIN32__)
+    resetRxPairs();
+#endif
     /* leaving state tasks */
     switch(ptpClock->portState)
     {
@@ -290,6 +356,11 @@ doState(RunTimeOpts *rtOpts, PtpClock *ptpClock)
             DBGV("event STATE_DECISION_EVENT\n");
             ptpClock->record_update = FALSE;
             state = bmc(ptpClock->foreign, rtOpts, ptpClock);
+#if defined(__WIN32__)
+            if (state == ptpClock->portState &&
+                (state == PTP_SLAVE || state == PTP_UNCALIBRATED))
+                selectPairParent(ptpClock);
+#endif
             if(state != ptpClock->portState)
                 toState(state, rtOpts, ptpClock);
         }
@@ -639,6 +710,23 @@ handleSync(MsgHeader *header, Octet *msgIbuf, ssize_t length,
              header->sourcePortIdentity.portNumber);
         
         if (isFromCurrentParent) {
+#if defined(__WIN32__)
+            if ((header->flagField[0] & 0x02) == TWO_STEP_FLAG) {
+                if (rtOpts->recordFP)
+                    fprintf(rtOpts->recordFP, "%d %llu\n", header->sequenceId,
+                            ((time->seconds * 1000000000ULL) + time->nanoseconds));
+                integer64_to_internalTime(header->correctionfield, &correctionField);
+                handleRxPair(ptpClock, rtOpts, header->sequenceId,
+                             RX_PART_SYNC, time, &correctionField);
+                break;
+            }
+            /* A one-step Sync also advances the sequence watermark. */
+            selectPairParent(ptpClock);
+            if (pairCache.hasCompleted &&
+                !rxPairIsNewer(header->sequenceId, pairCache.lastCompleted))
+                break;
+            rxPairCommit(&pairCache, header->sequenceId);
+#endif
             ptpClock->sync_receive_time.seconds = time->seconds;
             ptpClock->sync_receive_time.nanoseconds = 
                 time->nanoseconds;
@@ -676,7 +764,11 @@ handleSync(MsgHeader *header, Octet *msgIbuf, ssize_t length,
                          &ptpClock->sync_receive_time,
                          &ptpClock->ofm_filt,rtOpts,
                          ptpClock,&correctionField);
+#if defined(__WIN32__)
+                updatePairedClock(rtOpts, ptpClock);
+#else
                 updateClock(rtOpts,ptpClock);
+#endif
                 break;
             }
         }
@@ -741,6 +833,15 @@ handleFollowUp(MsgHeader *header, Octet *msgIbuf, ssize_t length,
              header->sourcePortIdentity.portNumber);
         
         if (isFromCurrentParent) {
+#if defined(__WIN32__)
+            msgUnpackFollowUp(ptpClock->msgIbuf, &ptpClock->msgTmp.follow);
+            toInternalTime(&preciseOriginTimestamp,
+                           &ptpClock->msgTmp.follow.preciseOriginTimestamp);
+            integer64_to_internalTime(header->correctionfield, &correctionField);
+            handleRxPair(ptpClock, rtOpts, header->sequenceId,
+                         RX_PART_FOLLOW, &preciseOriginTimestamp, &correctionField);
+            break;
+#else
             if (ptpClock->waitingForFollow)	{
                 if ((ptpClock->recvSyncSequenceId == 
                      header->sequenceId)) {
@@ -765,6 +866,7 @@ handleFollowUp(MsgHeader *header, Octet *msgIbuf, ssize_t length,
             } else 
                 DBGV("Slave was not waiting a follow up "
                      "message \n");
+#endif
         } else 
             DBGV("Follow up message is not from current parent \n");
 

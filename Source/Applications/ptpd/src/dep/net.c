@@ -44,6 +44,12 @@
 Boolean 
 netShutdown(NetPath * netPath)
 {
+#if defined(SOCKETS_WSA2)
+    /* Closing both Windows sockets drops their memberships, including partial
+     * initialization. Do not use an uninitialized or already closed handle. */
+    netPath->multicastAddr = netPath->peerMulticastAddr = netPath->unicastAddr = 0;
+    return netShutdownWSA2(netPath);
+#else
     struct ip_mreq imr;
 
     /* Close General Multicast */
@@ -81,6 +87,7 @@ netShutdown(NetPath * netPath)
     netPath->generalSock = -1;
 #endif
     return TRUE;
+#endif
 }
 
 /*Test if network layer is OK for PTP*/
@@ -286,8 +293,8 @@ findIface(Octet * ifaceName, UInteger8 * communicationTechnology,
  * 
  * @return TRUE if successful
  */
-Boolean 
-netInit(NetPath * netPath, RunTimeOpts * rtOpts, PtpClock * ptpClock)
+static Boolean
+netInitImpl(NetPath * netPath, RunTimeOpts * rtOpts, PtpClock * ptpClock)
 {
     int temp;
     struct in_addr interfaceAddr, netAddr;
@@ -303,12 +310,33 @@ netInit(NetPath * netPath, RunTimeOpts * rtOpts, PtpClock * ptpClock)
 #endif
 
     /* open sockets */
+#if defined(SOCKETS_WSA2)
+    {
+        u_long nonblocking = 1;
+        netPath->eventSock = socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (netPath->eventSock == INVALID_SOCKET) {
+            ERROR("Event socket creation failed: WSA %d\n", WSAGetLastError());
+            return FALSE;
+        }
+        netPath->generalSock = socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (netPath->generalSock == INVALID_SOCKET) {
+            ERROR("General socket creation failed: WSA %d\n", WSAGetLastError());
+            return FALSE;
+        }
+        if (ioctlsocket(netPath->eventSock, FIONBIO, &nonblocking) == SOCKET_ERROR ||
+            ioctlsocket(netPath->generalSock, FIONBIO, &nonblocking) == SOCKET_ERROR) {
+            ERROR("Cannot configure nonblocking PTP sockets: WSA %d\n", WSAGetLastError());
+            return FALSE;
+        }
+    }
+#else
     if ((netPath->eventSock = socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP)) < 0
         || (netPath->generalSock = socket(PF_INET, SOCK_DGRAM, 
                           IPPROTO_UDP)) < 0) {
         PERROR("failed to initialize sockets");
         return FALSE;
     }
+#endif
     /* find a network interface */
     if (!(interfaceAddr.s_addr = 
           findIface(rtOpts->ifaceName, 
@@ -472,6 +500,16 @@ netInit(NetPath * netPath, RunTimeOpts * rtOpts, PtpClock * ptpClock)
     }
 #endif
     return TRUE;
+}
+
+Boolean
+netInit(NetPath *netPath, RunTimeOpts *rtOpts, PtpClock *ptpClock)
+{
+    Boolean ok = netInitImpl(netPath, rtOpts, ptpClock);
+#if defined(SOCKETS_WSA2)
+    if (!ok) netShutdown(netPath);
+#endif
+    return ok;
 }
 
 /*Check if data have been received*/

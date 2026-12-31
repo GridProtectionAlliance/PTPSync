@@ -40,6 +40,9 @@
 
 #define TIMER_INTERVAL 1
 unsigned int elapsed;
+#if defined(__WIN32__)
+static ULONGLONG timerTickBase;
+#endif
 
 void 
 catch_alarm(int sig)
@@ -52,15 +55,10 @@ void
 initTimer(void)
 {
 #if defined(__WIN32__)
-	struct timeval tv;
-
-	DBG("initTimer\n");
-
+	/* No timer-queue callback or event needed: select wakes at least every
+	 * 200 ms. GetTickCount64 does not jump when UTC is disciplined. */
 	elapsed = 0;
-	tv.tv_sec = TIMER_INTERVAL;
-	tv.tv_usec = 0;
-
-	setitimerWin32(&tv, catch_alarm);
+	timerTickBase = GetTickCount64();
 #else
 	struct itimerval itimer;
 
@@ -82,9 +80,16 @@ timerUpdate(IntervalTimer * itimer)
 {
 	int i, delta;
 
+#if defined(__WIN32__)
+	{
+	    ULONGLONG seconds = (GetTickCount64() - timerTickBase) / 1000ULL;
+	    delta = seconds > INT_MAX ? INT_MAX : (int)seconds;
+	    timerTickBase += (ULONGLONG)delta * 1000ULL;
+	}
+#else
 	delta = elapsed;
 	elapsed = 0;
-
+#endif
 	if (delta <= 0)
 		return;
 

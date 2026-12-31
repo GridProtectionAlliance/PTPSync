@@ -67,6 +67,12 @@ void issueManagement(MsgHeader*,MsgManagement*,RunTimeOpts*,PtpClock*);
 
 void addForeign(Octet*,MsgHeader*,PtpClock*);
 
+#if defined(__WIN32__)
+/* Use monotonic time: the system clock may be stepped by PTP. */
+static ULONGLONG listeningSince;
+#define PTP_LISTEN_RETRY_MS 30000ULL
+#endif
+
 /* loop forever. doState() has a switch for the actions and events to be
    checked for 'port_state'. the actions and events may or may not change
    'port_state' by calling toState(), but once they are done we loop around
@@ -87,6 +93,18 @@ protocol(RunTimeOpts *rtOpts, PtpClock *ptpClock)
         else if(!doInit(rtOpts, ptpClock))
             return;
         
+#if defined(__WIN32__)
+        if (ptpClock->slaveOnly && ptpClock->portState == PTP_LISTENING) {
+            double announceTimeoutMs = 1000.0 * ptpClock->announceReceiptTimeout *
+                                       pow(2, ptpClock->logAnnounceInterval);
+            double retryMs = announceTimeoutMs > PTP_LISTEN_RETRY_MS ?
+                             announceTimeoutMs : PTP_LISTEN_RETRY_MS;
+            if ((double)(GetTickCount64() - listeningSince) >= retryMs) {
+                INFO("No master; reopening PTP sockets\n");
+                toState(PTP_INITIALIZING, rtOpts, ptpClock);
+            }
+        }
+#endif
         if(ptpClock->message_activity)
             DBGV("activity\n");
         /* else */
@@ -165,6 +183,9 @@ toState(UInteger8 state, RunTimeOpts *rtOpts, PtpClock *ptpClock)
                (pow(2,ptpClock->logAnnounceInterval)), 
                ptpClock->itimer);
         ptpClock->portState = PTP_LISTENING;
+#if defined(__WIN32__)
+        listeningSince = GetTickCount64();
+#endif
         break;
 
     case PTP_MASTER:
@@ -249,6 +270,13 @@ doInit(RunTimeOpts *rtOpts, PtpClock *ptpClock)
     /* initialize networking */
     netShutdown(&ptpClock->netPath);
     if(!netInit(&ptpClock->netPath, rtOpts, ptpClock)) {
+#if defined(__WIN32__)
+        if (rtOpts->ifaceName[0]) {
+            ERROR("Network initialization failed; retrying in 2 s\n");
+            Sleep(2000);
+            return TRUE; /* remain INITIALIZING instead of exiting */
+        }
+#endif
         if (rtOpts->ifaceName[0]) {
             ERROR("failed to initialize network\n");
             toState(PTP_FAULTY, rtOpts, ptpClock);
@@ -258,6 +286,14 @@ doInit(RunTimeOpts *rtOpts, PtpClock *ptpClock)
     }
     
     /* initialize other stuff */
+#if defined(__WIN32__)
+    memset(ptpClock->itimer, 0, sizeof(ptpClock->itimer));
+    ptpClock->number_foreign_records = 0;
+    ptpClock->foreign_record_i = 0;
+    ptpClock->record_update = FALSE;
+    ptpClock->waitingForFollow = FALSE;
+    rtOpts->offset_first_updated = FALSE;
+#endif
     initData(rtOpts, ptpClock);
     initTimer();
     initClock(rtOpts, ptpClock);
@@ -314,6 +350,10 @@ doState(RunTimeOpts *rtOpts, PtpClock *ptpClock)
     case PTP_SLAVE:
         
         handle(rtOpts, ptpClock);
+#if defined(__WIN32__)
+        if (ptpClock->portState == PTP_FAULTY)
+            return; /* do not mask a socket fault with an announce timeout */
+#endif
         
         if(timerExpired(ANNOUNCE_RECEIPT_TIMER, ptpClock->itimer))  
         {

@@ -214,12 +214,12 @@ void
 divTime(TimeInternal *r, int divisor)
 {
 
-	uint64_t nanoseconds;
+	int64_t nanoseconds;
 
 	if (divisor <= 0)
 		return;
 
-	nanoseconds = ((uint64_t)r->seconds * 1000000000) + r->nanoseconds;
+	nanoseconds = ((int64_t)r->seconds * 1000000000) + r->nanoseconds;
 	nanoseconds /= divisor;
 
 	r->seconds = nanoseconds / 1000000000;

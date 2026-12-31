@@ -63,6 +63,7 @@ updateDelay(one_way_delay_filter * owd_filt, RunTimeOpts * rtOpts, PtpClock * pt
 {
 
     TimeInternal slave_to_master_delay;
+    TimeInternal pathDelay;
 
     /* calc 'slave_to_master_delay' */
     subTime(&slave_to_master_delay, &ptpClock->delay_req_receive_time, 
@@ -96,22 +97,23 @@ updateDelay(one_way_delay_filter * owd_filt, RunTimeOpts * rtOpts, PtpClock * pt
         subTime(&ptpClock->delaySM, &ptpClock->delay_req_receive_time, 
             &ptpClock->delay_req_send_time);
 
-        /* update 'one_way_delay' */
-        addTime(&ptpClock->meanPathDelay, &ptpClock->delaySM, 
-            &ptpClock->delayMS);
+        /* Compute a candidate before publishing it to the servo. */
+        addTime(&pathDelay, &ptpClock->delaySM, &ptpClock->delayMS);
+        subTime(&pathDelay, &pathDelay, correctionField);
 
-        /* Substract correctionField */
-        subTime(&ptpClock->meanPathDelay, &ptpClock->meanPathDelay, 
-            correctionField);
-
-        /* Compute one-way delay */
-        divTime(&ptpClock->meanPathDelay, 2);
-
-        if (ptpClock->meanPathDelay.seconds) {
-            /* cannot filter with secs, clear filter */
-            owd_filt->s_exp = owd_filt->nsec_prev = 0;
+        /* A negative E2E path delay is invalid; keep the last valid
+         * estimate and the existing delay filter state. */
+        if (pathDelay.seconds < 0 || pathDelay.nanoseconds < 0) {
+            INFO("updateDelay rejected negative E2E path delay\n");
             return;
         }
+
+        divTime(&pathDelay, 2);
+        if (pathDelay.seconds != 0) {
+            INFO("updateDelay rejected E2E path delay >= 1 second\n");
+            return;
+        }
+        ptpClock->meanPathDelay = pathDelay;
         /* avoid overflowing filter */
         s = rtOpts->s;
         while (abs(owd_filt->y) >> (31 - s))
